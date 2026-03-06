@@ -1,0 +1,16 @@
+[package]
+name = "osu-diff-calc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rosu-pp = "3.1"
+osu-db = { version = "0.2", default-features = false }
+rayon = "1.10"
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
