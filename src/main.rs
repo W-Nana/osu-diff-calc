@@ -1,4 +1,7 @@
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock};
+use std::thread;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -26,9 +29,32 @@ struct Cli {
     #[arg(short = 'j', long)]
     threads: Option<usize>,
 
+    /// Number of .osu files to buffer after sequential reads
+    #[arg(long, default_value_t = 256)]
+    read_ahead: usize,
+
     /// Only recalculate maps that have missing or incomplete star ratings
     #[arg(long)]
     missing_only: bool,
+}
+
+struct WorkItem {
+    idx: usize,
+    path: PathBuf,
+    mode: Mode,
+}
+
+struct LoadedWorkItem {
+    idx: usize,
+    path: PathBuf,
+    mode: Mode,
+    bytes: Result<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct RatingModCombo {
+    stored_mods: u32,
+    calc_mods: u32,
 }
 
 trait BeatmapRatingsExt {
@@ -56,56 +82,197 @@ impl BeatmapRatingsExt for Beatmap {
     }
 }
 
-// osu! mod bitflags: EZ=2, HR=16, DT=64, HT=256, FL=1024
-const BASE_MOD_COMBOS: &[u32] = &[0, 2, 16, 64, 256, 2 | 64, 16 | 64, 2 | 256, 16 | 256];
-const STD_MOD_COMBOS: &[u32] = &[
-    0,
-    2,
-    16,
-    64,
-    256,
-    2 | 64,
-    16 | 64,
-    2 | 256,
-    16 | 256,
-    1024,
-    64 | 1024,
-];
+// osu! legacy mod bitflags used as osu!.db star-rating keys.
+const MOD_EZ: u32 = 1 << 1;
+const MOD_TD: u32 = 1 << 2;
+const MOD_HD: u32 = 1 << 3;
+const MOD_HR: u32 = 1 << 4;
+const MOD_DT: u32 = 1 << 6;
+const MOD_HT: u32 = 1 << 8;
+const MOD_NC: u32 = MOD_DT | (1 << 9);
+const MOD_FL: u32 = 1 << 10;
 
-fn mod_combos_for_mode(mode: Mode) -> &'static [u32] {
-    match mode {
-        Mode::Standard => STD_MOD_COMBOS,
-        _ => BASE_MOD_COMBOS,
+const DIFFICULTY_ADJUST: &[u32] = &[0, MOD_EZ, MOD_HR];
+const SPEED_ADJUST: &[u32] = &[0, MOD_DT, MOD_HT, MOD_NC];
+
+static STD_MOD_COMBOS: OnceLock<Vec<RatingModCombo>> = OnceLock::new();
+static TAIKO_MOD_COMBOS: OnceLock<Vec<RatingModCombo>> = OnceLock::new();
+static CTB_MOD_COMBOS: OnceLock<Vec<RatingModCombo>> = OnceLock::new();
+static MANIA_MOD_COMBOS: OnceLock<Vec<RatingModCombo>> = OnceLock::new();
+
+fn product_mod_combos(groups: &[&[u32]]) -> Vec<u32> {
+    let mut combos = vec![0];
+
+    for group in groups {
+        combos = combos
+            .iter()
+            .flat_map(|base| group.iter().map(move |option| base | option))
+            .collect();
     }
+
+    combos.sort_unstable();
+    combos.dedup();
+    combos
+}
+
+fn stored_mod_combos_for_mode(mode: Mode) -> Vec<u32> {
+    match mode {
+        Mode::Standard => product_mod_combos(&[
+            &[0, MOD_TD],
+            DIFFICULTY_ADJUST,
+            SPEED_ADJUST,
+            &[0, MOD_HD],
+            &[0, MOD_FL],
+        ]),
+        Mode::Taiko | Mode::CatchTheBeat => {
+            product_mod_combos(&[DIFFICULTY_ADJUST, SPEED_ADJUST, &[0, MOD_HD], &[0, MOD_FL]])
+        }
+        Mode::Mania => product_mod_combos(&[DIFFICULTY_ADJUST, SPEED_ADJUST]),
+    }
+}
+
+fn build_rating_mod_combos(mode: Mode) -> Vec<RatingModCombo> {
+    stored_mod_combos_for_mode(mode)
+        .into_iter()
+        .map(|stored_mods| RatingModCombo {
+            stored_mods,
+            calc_mods: calc_mods_for_mode(mode, stored_mods),
+        })
+        .collect()
+}
+
+fn rating_mod_combos_for_mode(mode: Mode) -> &'static [RatingModCombo] {
+    match mode {
+        Mode::Standard => STD_MOD_COMBOS.get_or_init(|| build_rating_mod_combos(Mode::Standard)),
+        Mode::Taiko => TAIKO_MOD_COMBOS.get_or_init(|| build_rating_mod_combos(Mode::Taiko)),
+        Mode::CatchTheBeat => {
+            CTB_MOD_COMBOS.get_or_init(|| build_rating_mod_combos(Mode::CatchTheBeat))
+        }
+        Mode::Mania => MANIA_MOD_COMBOS.get_or_init(|| build_rating_mod_combos(Mode::Mania)),
+    }
+}
+
+fn calc_mods_for_mode(mode: Mode, stored_mods: u32) -> u32 {
+    let mut calc_mods = stored_mods;
+
+    // Nightcore is persisted as NC|DT but has the same difficulty as DT.
+    if calc_mods & MOD_NC == MOD_NC {
+        calc_mods &= !MOD_NC;
+        calc_mods |= MOD_DT;
+    }
+
+    match mode {
+        Mode::Standard => {
+            // HD only affects star rating through the flashlight skill.
+            if calc_mods & MOD_FL == 0 {
+                calc_mods &= !MOD_HD;
+            }
+        }
+        Mode::Taiko | Mode::CatchTheBeat => {
+            // Keep HD/FL as stored aliases for stable's exact DB keys, but they
+            // are not difficulty-adjusting mods for these rulesets.
+            calc_mods &= !(MOD_HD | MOD_FL);
+        }
+        Mode::Mania => {}
+    }
+
+    calc_mods
 }
 
 fn has_complete_ratings(beatmap: &Beatmap, mode: Mode) -> bool {
     let existing = beatmap.ratings(mode);
-    let required = mod_combos_for_mode(mode);
+    let required = rating_mod_combos_for_mode(mode);
     required
         .iter()
-        .all(|m| existing.iter().any(|(ms, _)| ms.bits() == *m))
+        .all(|m| existing.iter().any(|(ms, _)| ms.bits() == m.stored_mods))
 }
 
 type StarRatings = Vec<(ModSet, f64)>;
 
-fn calc_beatmap_ratings(osu_path: &Path, mode: Mode) -> Result<StarRatings> {
-    let map = rosu_pp::Beatmap::from_path(osu_path)
+fn calc_beatmap_ratings(osu_bytes: &[u8], osu_path: &Path, mode: Mode) -> Result<StarRatings> {
+    let map = rosu_pp::Beatmap::from_bytes(osu_bytes)
         .with_context(|| format!("failed to parse {:?}", osu_path))?;
 
     map.check_suspicion()
         .with_context(|| format!("suspicious beatmap {:?}", osu_path))?;
 
-    let combos = mod_combos_for_mode(mode);
-    let ratings = combos
-        .iter()
-        .map(|&mods| {
-            let attrs = Difficulty::new().mods(mods).calculate(&map);
-            (ModSet::from_bits(mods), attrs.stars())
-        })
-        .collect();
+    let combos = rating_mod_combos_for_mode(mode);
+    let mut stars_by_calc_mods: Vec<(u32, f64)> = Vec::new();
+    let mut ratings = Vec::with_capacity(combos.len());
+
+    for combo in combos {
+        let stars = match stars_by_calc_mods
+            .iter()
+            .find(|(calc_mods, _)| *calc_mods == combo.calc_mods)
+        {
+            Some((_, stars)) => *stars,
+            None => {
+                let attrs = Difficulty::new().mods(combo.calc_mods).calculate(&map);
+                let stars = attrs.stars();
+                stars_by_calc_mods.push((combo.calc_mods, stars));
+                stars
+            }
+        };
+
+        ratings.push((ModSet::from_bits(combo.stored_mods), stars));
+    }
 
     Ok(ratings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(mode: Mode, mods: u32) -> bool {
+        rating_mod_combos_for_mode(mode)
+            .iter()
+            .any(|combo| combo.stored_mods == mods)
+    }
+
+    #[test]
+    fn standard_mod_combos_include_hidden_and_nightcore_keys() {
+        assert!(has(Mode::Standard, MOD_HD));
+        assert!(has(Mode::Standard, MOD_HD | MOD_HR));
+        assert!(has(Mode::Standard, MOD_HD | MOD_DT));
+        assert!(has(Mode::Standard, MOD_HD | MOD_NC));
+        assert!(has(Mode::Standard, MOD_HD | MOD_HR | MOD_DT));
+        assert!(has(Mode::Standard, MOD_HD | MOD_HR | MOD_NC));
+        assert!(has(Mode::Standard, MOD_HD | MOD_FL));
+        assert!(has(
+            Mode::Standard,
+            MOD_TD | MOD_HD | MOD_FL | MOD_HR | MOD_NC
+        ));
+    }
+
+    #[test]
+    fn generated_mod_combos_skip_incompatible_pairs() {
+        let standard = rating_mod_combos_for_mode(Mode::Standard);
+
+        assert!(!standard
+            .iter()
+            .any(|combo| combo.stored_mods == MOD_EZ | MOD_HR));
+        assert!(!standard
+            .iter()
+            .any(|combo| combo.stored_mods == MOD_DT | MOD_HT));
+        assert!(!standard
+            .iter()
+            .any(|combo| combo.stored_mods == MOD_NC | MOD_HT));
+    }
+
+    #[test]
+    fn calculation_mods_collapse_equivalent_aliases() {
+        assert_eq!(calc_mods_for_mode(Mode::Standard, MOD_HD | MOD_DT), MOD_DT);
+        assert_eq!(calc_mods_for_mode(Mode::Standard, MOD_HD | MOD_NC), MOD_DT);
+        assert_eq!(
+            calc_mods_for_mode(Mode::Standard, MOD_HD | MOD_FL | MOD_NC),
+            MOD_HD | MOD_FL | MOD_DT
+        );
+        assert_eq!(
+            calc_mods_for_mode(Mode::Taiko, MOD_HD | MOD_FL | MOD_NC),
+            MOD_DT
+        );
+    }
 }
 
 fn main() -> Result<()> {
@@ -128,7 +295,7 @@ fn main() -> Result<()> {
         listing.version,
     );
 
-    let work: Vec<(usize, PathBuf, Mode)> = listing
+    let mut work: Vec<WorkItem> = listing
         .beatmaps
         .iter()
         .enumerate()
@@ -141,9 +308,15 @@ fn main() -> Result<()> {
                 return None;
             }
 
-            Some((i, path, bm.mode))
+            Some(WorkItem {
+                idx: i,
+                path,
+                mode: bm.mode,
+            })
         })
         .collect();
+
+    work.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.idx.cmp(&b.idx)));
 
     let total = work.len();
     if total == 0 {
@@ -152,6 +325,10 @@ fn main() -> Result<()> {
     }
 
     println!("Calculating difficulty for {} beatmaps...", total);
+    println!(
+        "Reading .osu files sequentially with {} file(s) of read-ahead...",
+        cli.read_ahead
+    );
 
     let pb = ProgressBar::new(total as u64);
     pb.set_style(
@@ -161,21 +338,45 @@ fn main() -> Result<()> {
             .progress_chars("█▉▊▋▌▍▎▏ "),
     );
 
-    let outcomes: Vec<(usize, Mode, Result<StarRatings>)> = work
-        .par_iter()
-        .map(|(idx, path, mode)| {
-            let result = calc_beatmap_ratings(path, *mode);
-            pb.inc(1);
-            (*idx, *mode, result)
-        })
-        .collect();
+    let (tx, rx) = mpsc::sync_channel(cli.read_ahead);
+    let reader = thread::spawn(move || {
+        for item in work {
+            let bytes =
+                fs::read(&item.path).with_context(|| format!("failed to read {:?}", item.path));
+            let loaded = LoadedWorkItem {
+                idx: item.idx,
+                path: item.path,
+                mode: item.mode,
+                bytes,
+            };
 
-    pb.finish_with_message("done");
+            if tx.send(loaded).is_err() {
+                break;
+            }
+        }
+    });
 
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker_pb = pb.clone();
+    let worker = thread::spawn(move || {
+        rx.into_iter()
+            .par_bridge()
+            .for_each_with(result_tx, |tx, loaded| {
+                let result = loaded
+                    .bytes
+                    .and_then(|bytes| calc_beatmap_ratings(&bytes, &loaded.path, loaded.mode));
+                worker_pb.inc(1);
+                let _ = tx.send((loaded.idx, loaded.mode, result));
+            });
+    });
+
+    let mut processed_count: u64 = 0;
     let mut success_count: u64 = 0;
     let mut errors: Vec<String> = Vec::new();
 
-    for (idx, mode, outcome) in outcomes {
+    for (idx, mode, outcome) in result_rx {
+        processed_count += 1;
+
         match outcome {
             Ok(ratings) => {
                 *listing.beatmaps[idx].ratings_mut(mode) = ratings;
@@ -189,7 +390,21 @@ fn main() -> Result<()> {
         }
     }
 
-    let fail_count = total as u64 - success_count;
+    if reader.join().is_err() {
+        bail!("Reader thread panicked");
+    }
+
+    if worker.join().is_err() {
+        bail!("Worker thread panicked");
+    }
+
+    pb.finish_with_message("done");
+
+    if processed_count != total as u64 {
+        bail!("Only processed {} of {} beatmaps", processed_count, total);
+    }
+
+    let fail_count = processed_count - success_count;
     println!(
         "Calculated: {} success, {} failed/skipped",
         success_count, fail_count

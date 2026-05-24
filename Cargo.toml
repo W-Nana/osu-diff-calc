@@ -1,10 +1,10 @@
 [package]
 name = "osu-diff-calc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 [dependencies]
-rosu-pp = "3.1"
+rosu-pp = "4.0.1"
 osu-db = { version = "0.2", default-features = false }
 rayon = "1.10"
 clap = { version = "4", features = ["derive"] }

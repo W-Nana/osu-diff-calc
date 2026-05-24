@@ -16,8 +16,16 @@ osu-diff-calc --db /path/to/osu!.db --songs /path/to/Songs
 | `--songs` | Path to the osu! `Songs` folder |
 | `--missing-only` | Only recalculate maps with missing or incomplete ratings |
 | `-j, --threads` | Number of threads (defaults to all cores) |
+| `--read-ahead` | Number of `.osu` files to buffer after sequential reads (default: 256) |
 
 A backup (`osu!.db.bak`) is created before writing.
+
+For HDD-backed `Songs` folders, use a moderate thread count and keep sequential
+read-ahead enabled to reduce random seek pressure:
+
+```bash
+osu-diff-calc --db /path/to/osu!.db --songs /path/to/Songs -j 4 --read-ahead 256
+```
 
 ## Build
 
